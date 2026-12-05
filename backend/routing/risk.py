@@ -131,3 +131,133 @@ def evaluate_checkpoint_risk(
         load_escalated=load_escalated and RISK_SCORES[wind_level] == best_score,
         reasons=reasons,
     )
+
+
+def summarize_route_risk(checkpoints: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate distance-weighted risk exposure across a route's checkpoints."""
+    miles_by_level = {level: 0.0 for level in RISK_LEVELS}
+    total_miles = 0.0
+    weighted_score_sum = 0.0
+    max_score = 0
+    max_wind = 0.0
+    max_rain = 0.0
+    max_snow = 0.0
+    load_escalated_count = 0
+
+    for cp in checkpoints:
+        seg = float(cp.get("segment_miles", 0.0))
+        risk = cp["risk"]
+        weather = cp["weather"]
+        level = risk["level"]
+        score = int(risk["score"])
+
+        miles_by_level[level] += seg
+        total_miles += seg
+        weighted_score_sum += score * seg
+        if score > max_score:
+            max_score = score
+        if risk.get("load_escalated"):
+            load_escalated_count += 1
+
+        max_wind = max(max_wind, float(weather.get("wind_mph", 0.0)))
+        max_rain = max(max_rain, float(weather.get("rain_in_hr", 0.0)))
+        max_snow = max(max_snow, float(weather.get("snow_in_hr", 0.0)))
+
+    avg_risk = (weighted_score_sum / total_miles) if total_miles > 0 else 0.0
+    overall_level = RISK_LEVELS[max_score]
+
+    return {
+        "overall_level": overall_level,
+        "overall_label": RISK_LABELS[overall_level],
+        "max_score": max_score,
+        "avg_risk": round(avg_risk, 3),
+        "miles_by_level": {k: round(v, 1) for k, v in miles_by_level.items()},
+        "no_travel_miles": round(miles_by_level["no_travel"], 1),
+        "severe_miles": round(miles_by_level["severe"], 1),
+        "high_miles": round(miles_by_level["high"], 1),
+        "moderate_miles": round(miles_by_level["moderate"], 1),
+        "low_miles": round(miles_by_level["low"], 1),
+        "peak_wind_mph": round(max_wind, 1),
+        "peak_rain_in_hr": round(max_rain, 2),
+        "peak_snow_in_hr": round(max_snow, 2),
+        "load_escalated_checkpoints": load_escalated_count,
+    }
+
+
+def _route_sort_key(route: dict[str, Any]) -> tuple[float, float, float, float, float]:
+    s = route["summary"]
+    # Priority: fewest No Travel miles -> fewest Severe miles -> fewest High miles ->
+    # lowest average risk -> shortest travel time.
+    return (
+        float(s["no_travel_miles"]),
+        float(s["severe_miles"]),
+        float(s["high_miles"]),
+        float(s["avg_risk"]),
+        float(route["duration_seconds"]),
+    )
+
+
+def _format_minutes_diff(seconds_diff: float) -> str:
+    mins = max(1, round(abs(seconds_diff) / 60.0))
+    if mins < 60:
+        return f"{mins} min"
+    hrs, rem = divmod(mins, 60)
+    return f"{hrs}h {rem}m" if rem else f"{hrs}h"
+
+
+def rank_routes(routes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Sort candidate routes from safest/best to worst and attach recommendation metadata."""
+    if not routes:
+        return []
+
+    ranked = sorted(routes, key=_route_sort_key)
+
+    for idx, route in enumerate(ranked):
+        route["rank"] = idx + 1
+        route["is_recommended"] = idx == 0
+
+    best = ranked[0]
+    best_s = best["summary"]
+
+    if best_s["no_travel_miles"] > 0:
+        best["recommendation_reason"] = (
+            f"All routes hit No Travel conditions; this option minimizes exposure "
+            f"({best_s['no_travel_miles']:.0f} mi No Travel). Delaying departure is advised."
+        )
+    elif len(ranked) == 1:
+        best["recommendation_reason"] = "Only viable route found for this origin and destination."
+    else:
+        runner_up = ranked[1]
+        ru_s = runner_up["summary"]
+        if ru_s["no_travel_miles"] > best_s["no_travel_miles"]:
+            best["recommendation_reason"] = (
+                f"Avoids {ru_s['no_travel_miles']:.0f} mi of No Travel conditions present on {runner_up['name']}."
+            )
+        elif ru_s["severe_miles"] > best_s["severe_miles"]:
+            best["recommendation_reason"] = (
+                f"Fewest severe-weather miles ({best_s['severe_miles']:.0f} mi vs {ru_s['severe_miles']:.0f} mi on {runner_up['name']})."
+            )
+        elif ru_s["high_miles"] > best_s["high_miles"]:
+            best["recommendation_reason"] = (
+                f"Fewest high-risk miles ({best_s['high_miles']:.0f} mi vs {ru_s['high_miles']:.0f} mi on {runner_up['name']})."
+            )
+        elif ru_s["avg_risk"] - best_s["avg_risk"] >= 0.05:
+            best["recommendation_reason"] = (
+                f"Lowest average corridor risk ({best_s['avg_risk']:.2f} vs {ru_s['avg_risk']:.2f} on {runner_up['name']})."
+            )
+        else:
+            diff_sec = runner_up["duration_seconds"] - best["duration_seconds"]
+            if diff_sec >= 60:
+                best["recommendation_reason"] = (
+                    f"Comparable weather risk across options; saves {_format_minutes_diff(diff_sec)} over {runner_up['name']}."
+                )
+            else:
+                best["recommendation_reason"] = (
+                    "Best overall balance of low weather exposure and shortest drive time."
+                )
+
+    for route in ranked[1:]:
+        route["recommendation_reason"] = ""
+
+    return ranked
+
