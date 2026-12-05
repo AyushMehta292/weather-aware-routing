@@ -173,17 +173,27 @@ def fetch_candidate_routes(
                         if len(routes) >= target_count:
                             break
 
+    primary_mid = _route_midpoint(routes[0]["geometry"]["coordinates"])
     formatted: list[dict[str, Any]] = []
     for idx, r in enumerate(routes[:target_count]):
         dist_miles = r["distance"] / METERS_PER_MILE
-        # Extract primary road hint from leg summary when OSRM provides one
         leg_summaries = [leg.get("summary", "").strip() for leg in r.get("legs", []) if leg.get("summary")]
         via_hint = ", ".join(dict.fromkeys(leg_summaries))
-        label = f"Route {idx + 1}"
+
         if via_hint:
-            # Keep highway summary short (first 2 segments)
             short_via = ", ".join(p.strip() for p in via_hint.split(",")[:2])
-            label = f"Route {idx + 1} · via {short_via}"
+            label = f"Route {idx + 1} · {short_via}"
+        elif idx == 0:
+            label = "Route 1 · Primary"
+        else:
+            alt_mid = _route_midpoint(r["geometry"]["coordinates"])
+            dlat = alt_mid[0] - primary_mid[0]
+            dlon = alt_mid[1] - primary_mid[1]
+            if abs(dlat) >= abs(dlon):
+                corridor = "Northern Alt" if dlat >= 0 else "Southern Alt"
+            else:
+                corridor = "Eastern Alt" if dlon >= 0 else "Western Alt"
+            label = f"Route {idx + 1} · {corridor}"
 
         formatted.append(
             {
@@ -234,7 +244,11 @@ def fetch_hourly_weather_batch(
     end_dt: Any,
     chunk_size: int = 40,
 ) -> list[dict[str, Any]]:
-    """Fetch hourly weather forecasts for a list of (lat, lon) coordinates in parallel batches."""
+    """
+    Fetch hourly weather forecasts for a list of (lat, lon) coordinates in parallel batches.
+    Deduplicates coordinates within ~1.4 miles (0.02 deg) so overlapping route segments
+    at 10-mile sampling intervals don't trigger redundant Open-Meteo calls.
+    """
     if not coords:
         return []
 
@@ -249,8 +263,19 @@ def fetch_hourly_weather_batch(
     start_str = s_date.isoformat()
     end_str = e_date.isoformat()
 
-    chunks = [coords[i : i + chunk_size] for i in range(0, len(coords), chunk_size)]
-    results: list[dict[str, Any]] = [None] * len(chunks)  # type: ignore[list-item]
+    unique_coords: list[tuple[float, float]] = []
+    key_to_idx: dict[tuple[int, int], int] = {}
+    orig_to_unique: list[int] = []
+
+    for lat, lon in coords:
+        key = (round(lat / 0.02), round(lon / 0.02))
+        if key not in key_to_idx:
+            key_to_idx[key] = len(unique_coords)
+            unique_coords.append((lat, lon))
+        orig_to_unique.append(key_to_idx[key])
+
+    chunks = [unique_coords[i : i + chunk_size] for i in range(0, len(unique_coords), chunk_size)]
+    results: list[list[dict[str, Any]]] = [[] for _ in chunks]
 
     try:
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -260,14 +285,15 @@ def fetch_hourly_weather_batch(
             }
             for fut in concurrent.futures.as_completed(future_map):
                 idx = future_map[fut]
-                results[idx] = fut.result()  # type: ignore[assignment]
+                results[idx] = fut.result()
     except Exception as exc:
         raise ExternalServiceError(f"Weather forecast service unavailable: {exc}") from exc
 
-    flat: list[dict[str, Any]] = []
+    unique_flat: list[dict[str, Any]] = []
     for batch in results:
-        flat.extend(batch)  # type: ignore[arg-type]
-    return flat
+        unique_flat.extend(batch)
+
+    return [unique_flat[u_idx] for u_idx in orig_to_unique]
 
 
 def _parse_utc_hour(iso_hour: str) -> Any:
