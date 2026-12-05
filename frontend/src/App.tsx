@@ -1,9 +1,10 @@
 import { useCallback, useMemo, useState } from "react";
-import { Truck } from "lucide-react";
+import { ShieldAlert, Truck } from "lucide-react";
 import { analyzeRoutes } from "./api";
 import CheckpointTable from "./components/CheckpointTable";
 import HeatmapControls from "./components/HeatmapControls";
 import MapView from "./components/MapView";
+import RiskRulesModal from "./components/RiskRulesModal";
 import RouteCard from "./components/RouteCard";
 import TripForm, { type TripFormState } from "./components/TripForm";
 import type { AnalyzeResponse, Checkpoint, HeatmapMetric } from "./types";
@@ -25,6 +26,7 @@ export default function App() {
   const [focusedCheckpoint, setFocusedCheckpoint] = useState<Checkpoint | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [rulesOpen, setRulesOpen] = useState(false);
 
   // Corridor heatmap controls
   const [heatmapVisible, setHeatmapVisible] = useState(true);
@@ -87,6 +89,14 @@ export default function App() {
               <p className="brand-subtitle">Weather-Aware Truck Routing</p>
             </div>
           </div>
+          <button
+            type="button"
+            className="header-rules-btn"
+            onClick={() => setRulesOpen(true)}
+          >
+            <ShieldAlert size={13} />
+            Rules
+          </button>
         </header>
 
         <div className="sidebar-body">
@@ -175,6 +185,8 @@ export default function App() {
           />
         )}
       </main>
+
+      <RiskRulesModal open={rulesOpen} onClose={() => setRulesOpen(false)} />
     </div>
   );
 }
