@@ -61,17 +61,20 @@ Open `http://localhost:5173`. Vite proxies `/api/*` requests to `http://127.0.0.
 
 ## Deploying to Vercel
 
-This repository is configured (`vercel.json` + `api/index.py`) to deploy both the Vite React frontend and Django WSGI API in a single Vercel project:
+This repository is configured for **Vercel Services** (`vercel.json`) with two services in one project:
 
-1. Import this repository in the Vercel dashboard.
+- `backend` (`root: "backend"`, Django WSGI `config.wsgi:application`) routed at `/api/*`
+- `frontend` (`root: "frontend"`, Vite React SPA) routed at `/*`
+
+1. Import this repository in Vercel from the repository root and select the **Services** framework preset.
 2. Keep the default settings (Vercel reads `vercel.json` automatically; no environment variables are required).
-3. Click **Deploy**.
+3. Click **Deploy**, or run `vercel dev` locally to test both services together.
 
 ## Project Layout
 
 ```text
-api/index.py                 # Vercel Python WSGI entrypoint
 backend/
+  requirements.txt           # Python dependencies for the Django service
   config/                    # Django settings, URLs, WSGI
   routing/
     geo.py                   # Haversine, checkpoint sampler, corridor grid
@@ -83,6 +86,6 @@ frontend/
   src/
     components/              # TripForm, LocationInput, MapView, HeatmapControls, RouteCard, CheckpointTable
     utils/format.ts          # Duration, ETA, and risk color helpers
-    api.ts                   # Typed API client
-vercel.json                  # Full-stack Vercel routing config
+    api.ts                   # Typed API client calling same-origin /api/*
+vercel.json                  # Vercel Services config and public rewrites
 ```
