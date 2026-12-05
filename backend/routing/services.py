@@ -197,3 +197,179 @@ def fetch_candidate_routes(
         )
 
     return formatted
+
+
+def _fetch_open_meteo_chunk(
+    chunk: list[tuple[float, float]],
+    start_date: str,
+    end_date: str,
+) -> list[dict[str, Any]]:
+    params = {
+        "latitude": ",".join(f"{lat:.4f}" for lat, _ in chunk),
+        "longitude": ",".join(f"{lon:.4f}" for _, lon in chunk),
+        "hourly": "wind_speed_10m,rain,snowfall,temperature_2m,weather_code",
+        "wind_speed_unit": "mph",
+        "precipitation_unit": "inch",
+        "temperature_unit": "fahrenheit",
+        "timezone": "UTC",
+        "start_date": start_date,
+        "end_date": end_date,
+    }
+    resp = _session.get(
+        "https://api.open-meteo.com/v1/forecast",
+        params=params,
+        timeout=REQUEST_TIMEOUT,
+    )
+    resp.raise_for_status()
+    payload = resp.json()
+    # Open-Meteo returns a dict for 1 coordinate and a list for >1 coordinates.
+    if isinstance(payload, dict):
+        return [payload]
+    return payload
+
+
+def fetch_hourly_weather_batch(
+    coords: list[tuple[float, float]],
+    start_dt: Any,
+    end_dt: Any,
+    chunk_size: int = 40,
+) -> list[dict[str, Any]]:
+    """Fetch hourly weather forecasts for a list of (lat, lon) coordinates in parallel batches."""
+    if not coords:
+        return []
+
+    from datetime import datetime, timedelta, timezone
+
+    now_utc = datetime.now(timezone.utc)
+    min_allowed = (now_utc - timedelta(days=1)).date()
+    max_allowed = (now_utc + timedelta(days=15)).date()
+
+    s_date = max(min_allowed, min(max_allowed, start_dt.date()))
+    e_date = max(s_date, min(max_allowed, end_dt.date()))
+    start_str = s_date.isoformat()
+    end_str = e_date.isoformat()
+
+    chunks = [coords[i : i + chunk_size] for i in range(0, len(coords), chunk_size)]
+    results: list[dict[str, Any]] = [None] * len(chunks)  # type: ignore[list-item]
+
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            future_map = {
+                pool.submit(_fetch_open_meteo_chunk, ch, start_str, end_str): idx
+                for idx, ch in enumerate(chunks)
+            }
+            for fut in concurrent.futures.as_completed(future_map):
+                idx = future_map[fut]
+                results[idx] = fut.result()  # type: ignore[assignment]
+    except Exception as exc:
+        raise ExternalServiceError(f"Weather forecast service unavailable: {exc}") from exc
+
+    flat: list[dict[str, Any]] = []
+    for batch in results:
+        flat.extend(batch)  # type: ignore[arg-type]
+    return flat
+
+
+def _parse_utc_hour(iso_hour: str) -> Any:
+    from datetime import datetime, timezone
+
+    return datetime.fromisoformat(iso_hour).replace(tzinfo=timezone.utc)
+
+
+def extract_weather_at_time(forecast_item: dict[str, Any], target_dt: Any) -> dict[str, Any]:
+    """Pick the hourly weather slot nearest to `target_dt`."""
+    hourly = forecast_item.get("hourly", {})
+    times: list[str] = hourly.get("time", [])
+    if not times:
+        return {
+            "wind_mph": 0.0,
+            "rain_in_hr": 0.0,
+            "snow_in_hr": 0.0,
+            "temp_f": None,
+            "weather_code": 0,
+            "forecast_time": target_dt.isoformat(),
+        }
+
+    # Compute hourly offset directly from first slot to avoid parsing every timestamp
+    first_dt = _parse_utc_hour(times[0])
+    diff_hours = round((target_dt - first_dt).total_seconds() / 3600.0)
+    idx = max(0, min(len(times) - 1, int(diff_hours)))
+
+    winds = hourly.get("wind_speed_10m", [])
+    rains = hourly.get("rain", [])
+    snows = hourly.get("snowfall", [])
+    temps = hourly.get("temperature_2m", [])
+    codes = hourly.get("weather_code", [])
+
+    def _safe_float(arr: list[Any], i: int) -> float:
+        val = arr[i] if i < len(arr) else None
+        return float(val) if val is not None else 0.0
+
+    temp_val = temps[idx] if idx < len(temps) and temps[idx] is not None else None
+    code_val = int(codes[idx]) if idx < len(codes) and codes[idx] is not None else 0
+
+    return {
+        "wind_mph": round(_safe_float(winds, idx), 1),
+        "rain_in_hr": round(_safe_float(rains, idx), 3),
+        "snow_in_hr": round(_safe_float(snows, idx), 2),
+        "temp_f": round(float(temp_val), 1) if temp_val is not None else None,
+        "weather_code": code_val,
+        "forecast_time": _parse_utc_hour(times[idx]).isoformat(),
+    }
+
+
+def build_corridor_heatmap(
+    route_geometries: list[list[list[float]]],
+    departure_dt: Any,
+    load_weight_lb: float,
+) -> dict[str, Any]:
+    """
+    Build a 0-48 hour corridor weather heatmap payload aligned to `departure_dt`.
+    Each frame contains compact [risk_score, wind_mph, rain_in_hr, snow_in_hr] tuples
+    so the frontend can scrub across all 49 hours without extra network requests.
+    """
+    from datetime import timedelta
+    from .geo import build_corridor_grid
+    from .risk import evaluate_checkpoint_risk
+
+    grid_points = build_corridor_grid(route_geometries, max_points=52)
+    if not grid_points:
+        return {"hours": [], "points": [], "frames": []}
+
+    end_dt = departure_dt + timedelta(hours=48)
+    forecasts = fetch_hourly_weather_batch(grid_points, departure_dt, end_dt)
+
+    # Align frame 0 to the departure hour
+    base_hour = departure_dt.replace(minute=0, second=0, microsecond=0)
+    hour_dts = [base_hour + timedelta(hours=h) for h in range(49)]
+    hours_iso = [dt.isoformat() for dt in hour_dts]
+
+    frames: list[list[list[float]]] = [[] for _ in range(49)]
+    for fc in forecasts:
+        hourly = fc.get("hourly", {})
+        times = hourly.get("time", [])
+        if not times:
+            for h in range(49):
+                frames[h].append([0, 0.0, 0.0, 0.0])
+            continue
+
+        first_dt = _parse_utc_hour(times[0])
+        base_offset = round((base_hour - first_dt).total_seconds() / 3600.0)
+        winds = hourly.get("wind_speed_10m", [])
+        rains = hourly.get("rain", [])
+        snows = hourly.get("snowfall", [])
+
+        for h in range(49):
+            idx = max(0, min(len(times) - 1, base_offset + h))
+            w = float(winds[idx]) if idx < len(winds) and winds[idx] is not None else 0.0
+            r = float(rains[idx]) if idx < len(rains) and rains[idx] is not None else 0.0
+            s = float(snows[idx]) if idx < len(snows) and snows[idx] is not None else 0.0
+            risk = evaluate_checkpoint_risk(w, r, s, load_weight_lb)
+            frames[h].append([risk.score, round(w, 1), round(r, 3), round(s, 2)])
+
+    return {
+        "hours": hours_iso,
+        "points": [[lon, lat] for lat, lon in grid_points],
+        "frames": frames,
+    }
+
