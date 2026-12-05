@@ -16,30 +16,7 @@ interface MapViewProps {
   onSelectRoute: (routeId: string) => void;
 }
 
-const BASE_STYLE: maplibregl.StyleSpecification = {
-  version: 8,
-  sources: {
-    "carto-positron": {
-      type: "raster",
-      tiles: [
-        "https://a.basemaps.cartocdn.com/light_all/{z}/{x}/{y}@2x.png",
-        "https://b.basemaps.cartocdn.com/light_all/{z}/{x}/{y}@2x.png",
-        "https://c.basemaps.cartocdn.com/light_all/{z}/{x}/{y}@2x.png",
-      ],
-      tileSize: 256,
-      attribution: "&copy; OpenStreetMap contributors &copy; CARTO",
-    },
-  },
-  layers: [
-    {
-      id: "carto-positron-layer",
-      type: "raster",
-      source: "carto-positron",
-      minzoom: 0,
-      maxzoom: 19,
-    },
-  ],
-};
+const BASE_STYLE = "https://tiles.openfreemap.org/styles/positron";
 
 function computeHeatWeight(
   tuple: [number, number, number, number],
@@ -439,7 +416,11 @@ export default function MapView({
 
     if (route) {
       popupRef.current?.remove();
-      popupRef.current = new maplibregl.Popup({ closeButton: true, offset: 12 })
+      popupRef.current = new maplibregl.Popup({
+        closeButton: true,
+        closeOnClick: false,
+        offset: 12,
+      })
         .setLngLat([focusedCheckpoint.lon, focusedCheckpoint.lat])
         .setHTML(buildPopupHtml(focusedCheckpoint, route.name))
         .addTo(map);
