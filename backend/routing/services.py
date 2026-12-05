@@ -209,14 +209,21 @@ def fetch_candidate_routes(
     return formatted
 
 
+import time as _time
+
+_WEATHER_CACHE: dict[tuple[float, float, str, str], tuple[float, dict[str, Any]]] = {}
+_CACHE_TTL_SECONDS = 600.0
+_CACHE_MAX_ENTRIES = 500
+
+
 def _fetch_open_meteo_chunk(
     chunk: list[tuple[float, float]],
     start_date: str,
     end_date: str,
 ) -> list[dict[str, Any]]:
     params = {
-        "latitude": ",".join(f"{lat:.4f}" for lat, _ in chunk),
-        "longitude": ",".join(f"{lon:.4f}" for _, lon in chunk),
+        "latitude": ",".join(f"{lat:.3f}" for lat, _ in chunk),
+        "longitude": ",".join(f"{lon:.3f}" for _, lon in chunk),
         "hourly": "wind_speed_10m,rain,snowfall,temperature_2m,weather_code",
         "wind_speed_unit": "mph",
         "precipitation_unit": "inch",
@@ -225,29 +232,71 @@ def _fetch_open_meteo_chunk(
         "start_date": start_date,
         "end_date": end_date,
     }
-    resp = _session.get(
-        "https://api.open-meteo.com/v1/forecast",
-        params=params,
-        timeout=REQUEST_TIMEOUT,
-    )
-    resp.raise_for_status()
-    payload = resp.json()
-    # Open-Meteo returns a dict for 1 coordinate and a list for >1 coordinates.
-    if isinstance(payload, dict):
-        return [payload]
-    return payload
+
+    last_exc: Exception | None = None
+    for attempt in range(3):
+        try:
+            resp = _session.get(
+                "https://api.open-meteo.com/v1/forecast",
+                params=params,
+                timeout=REQUEST_TIMEOUT,
+            )
+            if resp.status_code == 429 and attempt < 2:
+                _time.sleep(0.8 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            payload = resp.json()
+            # Open-Meteo returns a dict for 1 coordinate and a list for >1 coordinates.
+            if isinstance(payload, dict):
+                return [payload]
+            return payload
+        except Exception as exc:
+            last_exc = exc
+            if attempt < 2:
+                _time.sleep(0.5 * (attempt + 1))
+
+    raise ExternalServiceError(f"Weather forecast service unavailable: {last_exc}")
+
+
+def _snap_to_weather_grid(
+    coords: list[tuple[float, float]],
+    max_unique: int = 75,
+) -> tuple[list[tuple[float, float]], list[int]]:
+    """
+    Snap coordinates onto a spatial grid (~8-30 mi cells depending on route length)
+    so 10-mile checkpoint sampling on long corridors stays within Open-Meteo's
+    rate limits while keeping every checkpoint aligned to its exact ETA hour.
+    """
+    for cell_deg in (0.12, 0.20, 0.30, 0.45, 0.65):
+        unique_coords: list[tuple[float, float]] = []
+        key_to_idx: dict[tuple[int, int], int] = {}
+        orig_to_unique: list[int] = []
+
+        for lat, lon in coords:
+            glat = round(round(lat / cell_deg) * cell_deg, 3)
+            glon = round(round(lon / cell_deg) * cell_deg, 3)
+            key = (int(round(glat * 1000)), int(round(glon * 1000)))
+            if key not in key_to_idx:
+                key_to_idx[key] = len(unique_coords)
+                unique_coords.append((glat, glon))
+            orig_to_unique.append(key_to_idx[key])
+
+        if len(unique_coords) <= max_unique or cell_deg == 0.65:
+            return unique_coords, orig_to_unique
+
+    return coords, list(range(len(coords)))
 
 
 def fetch_hourly_weather_batch(
     coords: list[tuple[float, float]],
     start_dt: Any,
     end_dt: Any,
-    chunk_size: int = 40,
+    chunk_size: int = 80,
 ) -> list[dict[str, Any]]:
     """
-    Fetch hourly weather forecasts for a list of (lat, lon) coordinates in parallel batches.
-    Deduplicates coordinates within ~1.4 miles (0.02 deg) so overlapping route segments
-    at 10-mile sampling intervals don't trigger redundant Open-Meteo calls.
+    Fetch hourly weather forecasts for a list of (lat, lon) coordinates.
+    Uses spatial grid snapping + a 10-minute in-memory TTL cache so switching
+    between 10 / 25 / 50 mile intervals rarely triggers extra Open-Meteo calls.
     """
     if not coords:
         return []
@@ -263,37 +312,35 @@ def fetch_hourly_weather_batch(
     start_str = s_date.isoformat()
     end_str = e_date.isoformat()
 
-    unique_coords: list[tuple[float, float]] = []
-    key_to_idx: dict[tuple[int, int], int] = {}
-    orig_to_unique: list[int] = []
+    unique_coords, orig_to_unique = _snap_to_weather_grid(coords, max_unique=75)
 
-    for lat, lon in coords:
-        key = (round(lat / 0.02), round(lon / 0.02))
-        if key not in key_to_idx:
-            key_to_idx[key] = len(unique_coords)
-            unique_coords.append((lat, lon))
-        orig_to_unique.append(key_to_idx[key])
+    now_ts = _time.monotonic()
+    unique_results: list[dict[str, Any] | None] = [None] * len(unique_coords)
+    missing_indices: list[int] = []
 
-    chunks = [unique_coords[i : i + chunk_size] for i in range(0, len(unique_coords), chunk_size)]
-    results: list[list[dict[str, Any]]] = [[] for _ in chunks]
+    for i, (lat, lon) in enumerate(unique_coords):
+        cache_key = (lat, lon, start_str, end_str)
+        cached = _WEATHER_CACHE.get(cache_key)
+        if cached and (now_ts - cached[0]) < _CACHE_TTL_SECONDS:
+            unique_results[i] = cached[1]
+        else:
+            missing_indices.append(i)
 
-    try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            future_map = {
-                pool.submit(_fetch_open_meteo_chunk, ch, start_str, end_str): idx
-                for idx, ch in enumerate(chunks)
-            }
-            for fut in concurrent.futures.as_completed(future_map):
-                idx = future_map[fut]
-                results[idx] = fut.result()
-    except Exception as exc:
-        raise ExternalServiceError(f"Weather forecast service unavailable: {exc}") from exc
+    # Fetch missing cells sequentially in large chunks (typically 1 HTTP request)
+    for start in range(0, len(missing_indices), chunk_size):
+        batch_indices = missing_indices[start : start + chunk_size]
+        batch_coords = [unique_coords[i] for i in batch_indices]
+        fetched = _fetch_open_meteo_chunk(batch_coords, start_str, end_str)
 
-    unique_flat: list[dict[str, Any]] = []
-    for batch in results:
-        unique_flat.extend(batch)
+        if len(_WEATHER_CACHE) > _CACHE_MAX_ENTRIES:
+            _WEATHER_CACHE.clear()
 
-    return [unique_flat[u_idx] for u_idx in orig_to_unique]
+        for i, item in zip(batch_indices, fetched):
+            unique_results[i] = item
+            lat, lon = unique_coords[i]
+            _WEATHER_CACHE[(lat, lon, start_str, end_str)] = (now_ts, item)
+
+    return [unique_results[u_idx] or {} for u_idx in orig_to_unique]
 
 
 def _parse_utc_hour(iso_hour: str) -> Any:
@@ -344,26 +391,22 @@ def extract_weather_at_time(forecast_item: dict[str, Any], target_dt: Any) -> di
     }
 
 
-def build_corridor_heatmap(
-    route_geometries: list[list[list[float]]],
+def build_corridor_heatmap_from_forecasts(
+    grid_points: list[tuple[float, float]],
+    forecasts: list[dict[str, Any]],
     departure_dt: Any,
     load_weight_lb: float,
 ) -> dict[str, Any]:
     """
-    Build a 0-48 hour corridor weather heatmap payload aligned to `departure_dt`.
+    Build a 0-48 hour corridor weather heatmap payload from pre-fetched forecasts.
     Each frame contains compact [risk_score, wind_mph, rain_in_hr, snow_in_hr] tuples
     so the frontend can scrub across all 49 hours without extra network requests.
     """
     from datetime import timedelta
-    from .geo import build_corridor_grid
     from .risk import evaluate_checkpoint_risk
 
-    grid_points = build_corridor_grid(route_geometries, max_points=52)
     if not grid_points:
         return {"hours": [], "points": [], "frames": []}
-
-    end_dt = departure_dt + timedelta(hours=48)
-    forecasts = fetch_hourly_weather_batch(grid_points, departure_dt, end_dt)
 
     # Align frame 0 to the departure hour
     base_hour = departure_dt.replace(minute=0, second=0, microsecond=0)
@@ -398,4 +441,23 @@ def build_corridor_heatmap(
         "points": [[lon, lat] for lat, lon in grid_points],
         "frames": frames,
     }
+
+
+def build_corridor_heatmap(
+    route_geometries: list[list[list[float]]],
+    departure_dt: Any,
+    load_weight_lb: float,
+) -> dict[str, Any]:
+    from datetime import timedelta
+    from .geo import build_corridor_grid
+
+    grid_points = build_corridor_grid(route_geometries, max_points=36)
+    if not grid_points:
+        return {"hours": [], "points": [], "frames": []}
+    forecasts = fetch_hourly_weather_batch(
+        grid_points, departure_dt, departure_dt + timedelta(hours=48)
+    )
+    return build_corridor_heatmap_from_forecasts(
+        grid_points, forecasts, departure_dt, load_weight_lb
+    )
 

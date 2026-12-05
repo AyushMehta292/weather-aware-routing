@@ -1,4 +1,3 @@
-import concurrent.futures
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -7,11 +6,11 @@ from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_GET, require_POST
 
-from .geo import sample_route_checkpoints
+from .geo import build_corridor_grid, sample_route_checkpoints
 from .risk import evaluate_checkpoint_risk, rank_routes, summarize_route_risk
 from .services import (
     ExternalServiceError,
-    build_corridor_heatmap,
+    build_corridor_heatmap_from_forecasts,
     extract_weather_at_time,
     fetch_candidate_routes,
     fetch_hourly_weather_batch,
@@ -139,20 +138,24 @@ def analyze_routes(request):
         route_cp_slices.append((start_idx, len(all_coords)))
 
     route_geometries = [r["geometry"]["coordinates"] for r in routes]
+    grid_points = build_corridor_grid(route_geometries, max_points=36)
 
-    # Fetch checkpoint weather and corridor 0-48h heatmap concurrently
+    # Fetch checkpoint weather and 0-48h corridor heatmap grid in one unified batch
+    # so 10-mile sampling doesn't burst Open-Meteo's rate limit.
+    weather_end_dt = max(max_eta + timedelta(hours=1), departure_dt + timedelta(hours=48))
+    combined_coords = all_coords + grid_points
     try:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
-            cp_weather_fut = pool.submit(
-                fetch_hourly_weather_batch, all_coords, departure_dt, max_eta + timedelta(hours=1)
-            )
-            heatmap_fut = pool.submit(
-                build_corridor_heatmap, route_geometries, departure_dt, load_weight_lb
-            )
-            cp_forecasts = cp_weather_fut.result()
-            heatmap = heatmap_fut.result()
+        combined_forecasts = fetch_hourly_weather_batch(
+            combined_coords, departure_dt, weather_end_dt
+        )
     except ExternalServiceError as exc:
         return JsonResponse({"error": str(exc)}, status=502)
+
+    cp_forecasts = combined_forecasts[: len(all_coords)]
+    grid_forecasts = combined_forecasts[len(all_coords) :]
+    heatmap = build_corridor_heatmap_from_forecasts(
+        grid_points, grid_forecasts, departure_dt, load_weight_lb
+    )
 
     # Attach weather & risk evaluation to each checkpoint and summarize each route
     for route, (start_idx, end_idx) in zip(routes, route_cp_slices):
