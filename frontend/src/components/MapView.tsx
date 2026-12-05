@@ -1,6 +1,6 @@
 import { useEffect, useRef } from "react";
 import maplibregl from "maplibre-gl";
-import type { Checkpoint, LocationPoint, RouteOption } from "../types";
+import type { Checkpoint, HeatmapData, HeatmapMetric, LocationPoint, RouteOption } from "../types";
 import { RISK_BG, RISK_COLORS, RISK_LABELS, RISK_TEXT, formatEta } from "../utils/format";
 
 interface MapViewProps {
@@ -9,6 +9,10 @@ interface MapViewProps {
   routes: RouteOption[];
   selectedRouteId: string | null;
   focusedCheckpoint: Checkpoint | null;
+  heatmap: HeatmapData | null;
+  heatmapVisible: boolean;
+  heatmapHour: number;
+  heatmapMetric: HeatmapMetric;
   onSelectRoute: (routeId: string) => void;
 }
 
@@ -36,6 +40,25 @@ const BASE_STYLE: maplibregl.StyleSpecification = {
     },
   ],
 };
+
+function computeHeatWeight(
+  tuple: [number, number, number, number],
+  metric: HeatmapMetric
+): number {
+  const [riskScore, windMph, rainIn, snowIn] = tuple;
+  switch (metric) {
+    case "wind":
+      return Math.min(1, windMph / 55);
+    case "rain":
+      return Math.min(1, rainIn / 1.0);
+    case "snow":
+      return Math.min(1, snowIn / 3.0);
+    case "risk":
+    default:
+      // Keep a faint corridor footprint on clear days while scaling sharply for higher risk
+      return Math.min(1, (riskScore + 0.18) / 4.18);
+  }
+}
 
 function buildPopupHtml(cp: Checkpoint, routeName: string): string {
   const bg = RISK_BG[cp.risk.level];
@@ -76,6 +99,10 @@ export default function MapView({
   routes,
   selectedRouteId,
   focusedCheckpoint,
+  heatmap,
+  heatmapVisible,
+  heatmapHour,
+  heatmapMetric,
   onSelectRoute,
 }: MapViewProps) {
   const containerRef = useRef<HTMLDivElement>(null);
@@ -105,6 +132,11 @@ export default function MapView({
     map.on("load", () => {
       readyRef.current = true;
 
+      map.addSource("heatmap-source", {
+        type: "geojson",
+        data: { type: "FeatureCollection", features: [] },
+      });
+
       map.addSource("routes-source", {
         type: "geojson",
         data: { type: "FeatureCollection", features: [] },
@@ -113,6 +145,36 @@ export default function MapView({
       map.addSource("checkpoints-source", {
         type: "geojson",
         data: { type: "FeatureCollection", features: [] },
+      });
+
+      // Corridor weather heatmap beneath route strokes
+      map.addLayer({
+        id: "weather-heatmap",
+        type: "heatmap",
+        source: "heatmap-source",
+        paint: {
+          "heatmap-weight": ["get", "weight"],
+          "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 3, 0.9, 8, 1.4],
+          "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 3, 28, 6, 44, 9, 64],
+          "heatmap-opacity": 0.68,
+          "heatmap-color": [
+            "interpolate",
+            ["linear"],
+            ["heatmap-density"],
+            0.0,
+            "rgba(16, 185, 129, 0)",
+            0.15,
+            "rgba(16, 185, 129, 0.35)",
+            0.38,
+            "rgba(234, 179, 8, 0.58)",
+            0.62,
+            "rgba(249, 115, 22, 0.72)",
+            0.82,
+            "rgba(220, 38, 38, 0.82)",
+            1.0,
+            "rgba(127, 29, 29, 0.92)",
+          ],
+        },
       });
 
       // Unselected alternative routes
@@ -383,6 +445,56 @@ export default function MapView({
         .addTo(map);
     }
   }, [focusedCheckpoint, routes, selectedRouteId]);
+
+  // Sync heatmap frame GeoJSON and visibility
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map) return;
+
+    const applyHeatmap = () => {
+      const source = map.getSource("heatmap-source") as maplibregl.GeoJSONSource | undefined;
+      if (!source || !map.getLayer("weather-heatmap")) return;
+
+      map.setLayoutProperty(
+        "weather-heatmap",
+        "visibility",
+        heatmapVisible && heatmap && heatmap.points.length > 0 ? "visible" : "none"
+      );
+
+      if (!heatmap || !heatmapVisible || heatmap.frames.length === 0) {
+        source.setData({ type: "FeatureCollection", features: [] });
+        return;
+      }
+
+      const safeIdx = Math.max(0, Math.min(heatmap.frames.length - 1, heatmapHour));
+      const frame = heatmap.frames[safeIdx] ?? [];
+
+      const features: GeoJSON.Feature<GeoJSON.Point>[] = heatmap.points.map((coord, i) => {
+        const tuple = frame[i] ?? [0, 0, 0, 0];
+        return {
+          type: "Feature",
+          properties: {
+            weight: computeHeatWeight(tuple, heatmapMetric),
+          },
+          geometry: {
+            type: "Point",
+            coordinates: coord,
+          },
+        };
+      });
+
+      source.setData({
+        type: "FeatureCollection",
+        features,
+      });
+    };
+
+    if (readyRef.current) {
+      applyHeatmap();
+    } else {
+      map.once("load", applyHeatmap);
+    }
+  }, [heatmap, heatmapVisible, heatmapHour, heatmapMetric]);
 
   return <div ref={containerRef} className="map-container" />;
 }
